@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pendamping Rapor</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;700&display=swap" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<style>
+  body{font-family:'Space Grotesk',sans-serif;margin:0;padding:24px;background:#fff;color:#000}
+  .wrap{max-width:720px;margin:0 auto}
+  h1{font-size:22px;margin:0 0 8px}
+  label{display:block;margin:18px 0 6px;font-weight:700}
+  input,textarea,button{font:inherit;border:2px solid #000;border-radius:0;padding:10px;width:100%;box-sizing:border-box;background:#fff;color:#000}
+  textarea{height:300px;resize:vertical}
+  button{background:#000;color:#fff;cursor:pointer;margin-top:16px;font-weight:700}
+  button:disabled{opacity:.4;cursor:default}
+  .box{margin-top:16px;border:2px solid #000;padding:12px;white-space:pre-wrap;font-size:14px;line-height:1.5}
+  #err{font-weight:700;margin-top:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Pendamping Rapor</h1>
+  <p>Upload PDF rapor asli sekali, paste isian orang tua, lalu buat PDF.</p>
+
+  <label for="pdfIn">1. PDF rapor asli</label>
+  <input type="file" id="pdfIn" accept="application/pdf">
+
+  <label for="raw">2. Isian orang tua (paste)</label>
+  <textarea id="raw" placeholder="IDENTITAS PESERTA DIDIK&#10;&#10;1. Nama Lengkap Peserta Didik : ...&#10;2. Nomor Induk / NISN : ...&#10;..."></textarea>
+
+  <label><input type="checkbox" id="useAI" style="width:auto;margin-right:8px">Rapikan isian dengan AI (Groq). Data akan dikirim ke server Groq.</label>
+  <label for="groqKey">API key Groq (disimpan di browser ini saja, tidak ada di file)</label>
+  <input type="password" id="groqKey" placeholder="gsk_...">
+
+  <button id="go">Buat PDF</button>
+  <div class="box" id="preview" hidden></div>
+  <button id="dl" hidden>Download PDF</button>
+  <p id="err" role="alert"></p>
+</div>
+
+<script>
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+
+// Key diingat di browser ini saja (localStorage), tidak ditulis ke file
+document.getElementById('groqKey').value = localStorage.getItem('groqKey') || '';
+document.getElementById('groqKey').addEventListener('change', e => {
+  localStorage.setItem('groqKey', e.target.value.trim());
+});
+
+const TANGGAL = '01 Juli 2026';
+const $ = id => document.getElementById(id);
+const clean = s => (s || '').replace(/[()]/g, '').replace(/\s+/g, ' ').trim();
+const blankIfNone = s => /tidak perlu diisi/i.test(s) ? '' : s;
+
+// Urutan baris halaman 3 dari atas ke bawah (24 baris yang punya titik dua)
+const LABELS = [
+  'Nama Lengkap', 'NISN', 'Tempat, Tanggal Lahir', 'Jenis Kelamin', 'Agama',
+  'Status dalam Keluarga', 'Anak ke', 'Alamat Peserta Didik', 'Nomor Telepon Rumah', 'Sekolah Asal',
+  '(header) Diterima di sekolah ini', 'Di kelas', 'Pada tanggal', 'Ayah', 'Ibu',
+  'Alamat Orang Tua', 'Nomor Telepon Rumah (ortu)', '(header) Pekerjaan Orang Tua',
+  'Pekerjaan Ayah', 'Pekerjaan Ibu', 'Nama Wali Siswa', 'Alamat Wali', 'Nomor Telepon Wali', 'Pekerjaan Wali'
+];
+
+function parseWA(text) {
+  const d = {};
+  let sec = 0;
+  for (let line of text.split(/\r?\n/)) {
+    line = line.trim();
+    if (!line) continue;
+    const num = line.match(/^(\d{1,2})\.\s*/);
+    if (num) sec = +num[1];
+    const idx = line.indexOf(':');
+    if (idx < 0) continue;
+    const label = line.slice(0, idx).replace(/^(\d{1,2}\.|[ab]\.)\s*/i, '').trim().toLowerCase();
+    const val = blankIfNone(clean(line.slice(idx + 1)));
+
+    if (/nama lengkap/.test(label)) d.nama = val;
+    else if (/nisn/.test(label)) d.nisn = val;
+    else if (/tempat/.test(label)) d.ttl = val;
+    else if (/jenis kelamin/.test(label)) d.jk = val;
+    else if (label === 'agama') d.agama = val;
+    else if (/status dalam/.test(label)) d.status = val;
+    else if (/anak ke/.test(label)) d.anak = val;
+    else if (/alamat peserta/.test(label)) d.alamatPeserta = val;
+    else if (/sekolah asal/.test(label)) d.asal = val;
+    else if (/di kelas/.test(label)) {
+      const r = val.match(/\b(VIII|VII|IX)\b/i);
+      d.kelas = r ? r[1].toUpperCase() : val;
+    }
+    else if (/alamat orang tua/.test(label)) d.alamatOrtu = val;
+    else if (/nomor telepon/.test(label)) {
+      if (sec >= 13) d.telpOrtu = val;
+      else if (sec <= 9) d.telpPeserta = val;
+    }
+    else if (label === 'ayah') { if (sec === 12) d.ayah = val; else if (sec === 14) d.pekAyah = val; }
+    else if (label === 'ibu')  { if (sec === 12) d.ibu = val;  else if (sec === 14) d.pekIbu = val; }
+  }
+  return d;
+}
+
+// ---------- Perapian otomatis ----------
+const CITY = {
+  'bdg': 'Bandung', 'bandung': 'Bandung', 'bdg barat': 'Bandung Barat', 'bandung barat': 'Bandung Barat',
+  'cmhi': 'Cimahi', 'cimahi': 'Cimahi', 'jkt': 'Jakarta', 'jakarta': 'Jakarta',
+  'bgr': 'Bogor', 'bogor': 'Bogor', 'smi': 'Sukabumi', 'sbm': 'Sukabumi', 'sukabumi': 'Sukabumi',
+  'tsm': 'Tasikmalaya', 'tasik': 'Tasikmalaya', 'tasikmalaya': 'Tasikmalaya',
+  'smd': 'Sumedang', 'sumedang': 'Sumedang', 'bks': 'Bekasi', 'bekasi': 'Bekasi',
+  'tgr': 'Tangerang', 'tangerang': 'Tangerang', 'grt': 'Garut', 'garut': 'Garut',
+  'cjr': 'Cianjur', 'cianjur': 'Cianjur', 'pwk': 'Purwakarta', 'purwakarta': 'Purwakarta',
+  'dpk': 'Depok', 'depok': 'Depok'
+};
+const MONTH_NAMES = ['', 'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni', 'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'];
+const MONTHS = {
+  jan: 1, januari: 1, feb: 2, februari: 2, pebruari: 2, mar: 3, maret: 3, apr: 4, april: 4,
+  mei: 5, jun: 6, juni: 6, jul: 7, juli: 7, agu: 8, agt: 8, agustus: 8, sep: 9, september: 9,
+  okt: 10, oktober: 10, nov: 11, november: 11, des: 12, desember: 12
+};
+const UPPER_WORDS = new Set(['sd', 'smp', 'sma', 'smk', 'mi', 'mts', 'ra', 'it', 'sdit', 'tk', 'kb', 'pns', 'tni', 'polri', 'rt', 'rw']);
+const SMALL_WORDS = new Set(['dan', 'di', 'ke', 'dari', 'yang', 'atau']);
+const pad2 = s => String(s).padStart(2, '0');
+
+function titleCase(s) {
+  return s.replace(/\bSD\s+IT\b/i, 'SDIT').split(/\s+/).filter(Boolean).map((w, i) => {
+    const lw = w.toLowerCase();
+    if (UPPER_WORDS.has(lw.replace(/\.$/, ''))) return w.toUpperCase();
+    if (i > 0 && SMALL_WORDS.has(lw)) return lw;
+    return lw.replace(/(^|[-\/.])([a-z])/g, (m, p, c) => p + c.toUpperCase());
+  }).join(' ');
+}
+
+function normDate(s) {
+  s = s.trim();
+  let m = s.match(/(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{4})/);
+  if (m && MONTH_NAMES[+m[2]]) return pad2(m[1]) + ' ' + MONTH_NAMES[+m[2]] + ' ' + m[3];
+  m = s.match(/(\d{1,2})\s+([A-Za-z]+)\.?\s+(\d{4})/);
+  if (m && MONTHS[m[2].toLowerCase()]) return pad2(m[1]) + ' ' + MONTH_NAMES[MONTHS[m[2].toLowerCase()]] + ' ' + m[3];
+  return s;
+}
+
+function normPlace(p) {
+  const key = p.toLowerCase().replace(/\.$/, '').replace(/\s+/g, ' ').trim();
+  return CITY[key] || titleCase(p);
+}
+
+function normTtl(s) {
+  const m = s.match(/^(.*?)[,\s]*(\d{1,2}\s*[\/\-.]\s*\d{1,2}\s*[\/\-.]\s*\d{4}|\d{1,2}\s+[A-Za-z]+\.?\s+\d{4})\s*$/);
+  if (!m) return normPlace(s);
+  const place = m[1].replace(/[,\s]+$/, '');
+  const date = normDate(m[2]);
+  return (place ? normPlace(place) + ', ' : '') + date;
+}
+
+function normAlamat(s) {
+  let t = s.replace(/\s+/g, ' ').trim();
+  t = t.replace(/\b(jln|jl)\.?\s*/gi, 'Jl. ')
+       .replace(/\bkp\.?\s*/gi, 'Kp. ')
+       .replace(/\brt\.?\s*(\d{1,2})\s*\/\s*(\d{1,2})/gi, (m, a, b) => ', RT ' + pad2(a) + '/' + pad2(b))
+       .replace(/\brw\.?\s*(\d{1,2})/gi, (m, a) => ', RW ' + pad2(a))
+       .replace(/\b(kel|kelurahan)\.?\s*/gi, ', Kel. ')
+       .replace(/\b(kec|kecamatan)\.?\s*/gi, ', Kec. ')
+       .replace(/\b(kab|kabupaten)\.?\s*/gi, ', Kab. ');
+  return t.split(',').map(p => p.trim()).filter(Boolean).map(p => {
+    const m = p.match(/^(Kel\.|Kec\.|Kab\.|RT|RW)\s*(.*)$/i);
+    if (m) return m[1] + ' ' + titleCase(m[2]);
+    return titleCase(p);
+  }).join(', ');
+}
+
+function normPhone(s) {
+  let digits = s.replace(/\D/g, '');
+  if (digits.startsWith('62')) digits = '0' + digits.slice(2);
+  else if (digits.startsWith('8')) digits = '0' + digits;
+  return digits || s;
+}
+
+function normJk(s) {
+  if (/^(p|pr|perempuan|wanita|cewek)\b/i.test(s)) return 'Perempuan';
+  if (/^(l|lk|laki|pria|cowok)/i.test(s)) return 'Laki-Laki';
+  return titleCase(s);
+}
+
+function normJob(s) {
+  const k = s.toLowerCase().replace(/[^a-z ]/g, '').replace(/\s+/g, ' ').trim();
+  const map = {
+    'wira usaha': 'Wiraswasta', 'wirausaha': 'Wiraswasta', 'wiraswasta': 'Wiraswasta',
+    'ibu rumah tangga': 'Ibu Rumah Tangga', 'irt': 'Ibu Rumah Tangga',
+    'tidak bekerja': 'Tidak Bekerja', 'belum bekerja': 'Belum Bekerja',
+    'karyawan swasta': 'Karyawan Swasta', 'pns': 'PNS', 'pegawai negeri sipil': 'PNS'
+  };
+  return map[k] || titleCase(s);
+}
+
+function normalize(d) {
+  const o = { ...d };
+  if (o.nama) o.nama = titleCase(o.nama);
+  if (o.nisn) o.nisn = o.nisn.replace(/\D/g, '') || o.nisn;
+  if (o.ttl) o.ttl = normTtl(o.ttl);
+  if (o.jk) o.jk = normJk(o.jk);
+  if (o.agama) o.agama = titleCase(o.agama);
+  if (o.status) o.status = titleCase(o.status);
+  if (o.anak) o.anak = (o.anak.match(/\d+/) || [o.anak])[0];
+  if (o.alamatPeserta) o.alamatPeserta = normAlamat(o.alamatPeserta);
+  if (o.alamatOrtu) o.alamatOrtu = normAlamat(o.alamatOrtu);
+  if (o.telpPeserta) o.telpPeserta = normPhone(o.telpPeserta);
+  if (o.telpOrtu) o.telpOrtu = normPhone(o.telpOrtu);
+  if (o.asal) o.asal = titleCase(o.asal);
+  if (o.ayah) o.ayah = titleCase(o.ayah);
+  if (o.ibu) o.ibu = titleCase(o.ibu);
+  if (o.pekAyah) o.pekAyah = normJob(o.pekAyah);
+  if (o.pekIbu) o.pekIbu = normJob(o.pekIbu);
+  return o;
+}
+
+// Nilai untuk 24 baris. null = baris header (tanpa isian).
+function slotsFrom(d) {
+  const up = s => (s || '').toUpperCase();
+  return [
+    up(d.nama), d.nisn || '', d.ttl || '', d.jk || '', d.agama || '', d.status || '', d.anak || '',
+    d.alamatPeserta || '', d.telpPeserta || '', d.asal || '',
+    null, d.kelas || '', TANGGAL, up(d.ayah), up(d.ibu), d.alamatOrtu || '', d.telpOrtu || '',
+    null, d.pekAyah || '', d.pekIbu || '', '', '', '', ''
+  ];
+}
+
+function wrap(text, font, size, maxW) {
+  const out = [];
+  let cur = '';
+  for (const w of text.split(' ')) {
+    const t = cur ? cur + ' ' + w : w;
+    if (cur && font.widthOfTextAtSize(t, size) > maxW) { out.push(cur); cur = w; }
+    else cur = t;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+// Timpa teks yang ada di kotak sampul (teks setelah label tertentu)
+function replaceAfter(items, label, text, page, font, white, black) {
+  const i = items.findIndex(it => it.str.includes(label));
+  const target = items[i + 1];
+  if (i < 0 || !target) throw new Error('Kotak "' + label + '" di sampul tidak ditemukan');
+  const size = target.height || 12;
+  const x0 = target.transform[4], y0 = target.transform[5];
+  const tw = font.widthOfTextAtSize(text, size);
+  const boxW = Math.max(target.width, tw);
+  const cx = x0 + target.width / 2;
+  page.drawRectangle({ x: cx - boxW / 2 - 4, y: y0 - 3, width: boxW + 8, height: size + 6, color: white });
+  page.drawText(text, { x: cx - tw / 2, y: y0, size, font, color: black });
+}
+
+// Minta Groq merapikan isian. Hasilnya tetap dilewatkan ke normalize() setelahnya.
+async function aiNormalize(raw, key) {
+  const sys = 'Kamu merapikan data identitas peserta didik SMP Indonesia dari teks bebas. ' +
+    'Balas HANYA JSON valid dengan kunci: nama, nisn, ttl, jk, agama, status, anak, alamatPeserta, telpPeserta, asal, kelas, ayah, ibu, alamatOrtu, telpOrtu, pekAyah, pekIbu. ' +
+    'Aturan: ttl berbentuk "Kota, DD Bulan YYYY" (kota lengkap, bulan huruf awal kapital). ' +
+    'alamat memakai singkatan Jl., Kp., RT xx/xx, RW xx, Kel., Kec., Kab. dengan kapitalisasi rapi. ' +
+    'ayah dan ibu ditulis huruf kapital semua. pekerjaan dengan huruf awal kapital (misal "Wiraswasta", "Karyawan Swasta"). ' +
+    'kelas hanya angka romawi (VII, VIII, IX). jk berupa "Laki-Laki" atau "Perempuan". ' +
+    'telpPeserta dan telpOrtu hanya angka dengan awalan 0. nisn hanya angka. ' +
+    'Jika suatu data tidak ada, isi string kosong. Jangan menambah data yang tidak ada di teks.';
+
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+    body: JSON.stringify({
+      model: 'llama-3.3-70b-versatile',
+      temperature: 0,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: sys },
+        { role: 'user', content: raw }
+      ]
+    })
+  });
+  if (!res.ok) throw new Error('Groq menolak permintaan (status ' + res.status + '). Cek API key.');
+  const j = await res.json();
+  const text = j.choices[0].message.content.replace(/```json|```/g, '').trim();
+  return JSON.parse(text);
+}
+
+async function build() {
+  const file = $('pdfIn').files[0];
+  if (!file) throw new Error('Upload PDF rapor asli dulu.');
+  const raw = $('raw').value.trim();
+  if (!raw) throw new Error('Paste isian orang tua dulu.');
+
+  let d = parseWA(raw);
+  if ($('useAI').checked) {
+    const key = $('groqKey').value.trim();
+    if (!key) throw new Error('Isi API key Groq dulu, atau matikan opsi AI.');
+    try {
+      const ai = await aiNormalize(raw, key);
+      for (const k of Object.keys(ai)) if (ai[k]) d[k] = String(ai[k]);
+    } catch (e) {
+      throw new Error('AI gagal: ' + e.message);
+    }
+  }
+  d = normalize(d);
+  if (!d.nama || !d.nisn) throw new Error('Nama dan NISN wajib ada di isian.');
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const pdfjsDoc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+  const pdf = await PDFLib.PDFDocument.load(bytes);
+  const font = await pdf.embedFont(PDFLib.StandardFonts.Helvetica);
+  const fontB = await pdf.embedFont(PDFLib.StandardFonts.HelveticaBold);
+  const white = PDFLib.rgb(1, 1, 1), black = PDFLib.rgb(0, 0, 0);
+  const pages = pdf.getPages();
+
+  // --- Sampul (halaman 1): nama dan NISN ---
+  const items1 = (await (await pdfjsDoc.getPage(1)).getTextContent()).items.filter(i => i.str.trim());
+  replaceAfter(items1, 'Nama Peserta Didik', d.nama.toUpperCase(), pages[0], fontB, white, black);
+  replaceAfter(items1, 'NISN / NIS', d.nisn, pages[0], fontB, white, black);
+
+  // --- Halaman 3: identitas peserta didik ---
+  const p3 = await pdfjsDoc.getPage(3);
+  const items3 = (await p3.getTextContent()).items.filter(i => i.str.trim());
+  // Baris = semua teks yang mengandung ':', dikelompokkan per posisi vertikal.
+  // Ini tahan terhadap ':' yang menyatu dengan teks label.
+  const withColon = items3.filter(i => i.str.includes(':'));
+  const ys = [];
+  for (const it of withColon) {
+    const y = it.transform[5];
+    if (!ys.some(v => Math.abs(v - y) < 3)) ys.push(y);
+  }
+  ys.sort((a, b) => b - a);
+  if (ys.length !== LABELS.length) {
+    throw new Error('Format halaman 3 tidak sesuai (ditemukan ' + ys.length + ' baris, seharusnya ' + LABELS.length + ')');
+  }
+
+  const exact = withColon.filter(i => i.str.trim() === ':');
+  const colX = exact.length ? exact[0].transform[4] : withColon[0].transform[4];
+  const size = (exact[0] || withColon[0]).height || 9;
+  const rowsY = ys;
+  const W = pages[2].getWidth();
+  const RIGHT = W - 50;
+  const slots = slotsFrom(d);
+
+  // Hapus isi lama tiap baris (area nilai di kanan titik dua)
+  const valX = [];
+  for (let r = 0; r < rowsY.length; r++) {
+    const y = rowsY[r];
+    const next = rowsY[r + 1];
+    const vi = items3.filter(i => Math.abs(i.transform[5] - y) < 2 && i.transform[4] > colX + 2);
+    const x = vi.length ? Math.min(...vi.map(i => i.transform[4])) : colX + 10;
+    valX.push(x);
+    const bottom = next !== undefined ? next + 6 : y - 6;
+    pages[2].drawRectangle({
+      x: x - 2, y: bottom, width: RIGHT - (x - 2), height: (y + 10) - bottom, color: white
+    });
+  }
+
+  // Tanggal di tanda tangan (kanan bawah)
+  const sig = items3.find(i => i.str.includes('Bandung Barat,'));
+  if (sig) {
+    const txt = 'Bandung Barat, ' + TANGGAL;
+    const sz = sig.height || 10;
+    const tw = font.widthOfTextAtSize(txt, sz);
+    pages[2].drawRectangle({ x: sig.transform[4] - 2, y: sig.transform[5] - 3, width: Math.max(sig.width, tw) + 8, height: sz + 6, color: white });
+    pages[2].drawText(txt, { x: sig.transform[4], y: sig.transform[5], size: sz, font, color: black });
+  }
+
+  // Tulis isian baru
+  for (let r = 0; r < rowsY.length; r++) {
+    const val = slots[r];
+    if (!val) continue;
+    const lines = wrap(val, font, size, RIGHT - valX[r]);
+    lines.forEach((ln, k) => {
+      pages[2].drawText(ln, { x: valX[r], y: rowsY[r] - k * (size + 3), size, font, color: black });
+    });
+  }
+
+  const out = await pdf.save();
+  const url = URL.createObjectURL(new Blob([out], { type: 'application/pdf' }));
+  const dl = $('dl');
+  dl.hidden = false;
+  dl.onclick = () => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'Rapor_' + d.nama.replace(/\s+/g, '_') + '.pdf';
+    a.click();
+  };
+
+  // Ringkasan isian untuk dicek
+  const prev = $('preview');
+  prev.hidden = false;
+  prev.textContent = LABELS.map((l, r) => slots[r] === null ? null : l + ': ' + (slots[r] || '(kosong)'))
+    .filter(Boolean).join('\n');
+}
+
+$('go').addEventListener('click', async () => {
+  $('err').textContent = '';
+  $('go').disabled = true;
+  $('go').textContent = 'Memproses...';
+  try {
+    await build();
+  } catch (e) {
+    $('err').textContent = e.message || String(e);
+  } finally {
+    $('go').disabled = false;
+    $('go').textContent = 'Buat PDF';
+  }
+});
+</script>
+</body>
+</html>
