@@ -24,37 +24,37 @@
 <div class="wrap">
   <h1>Pendamping Rapor</h1>
   <p>Upload PDF rapor asli sekali, paste isian orang tua, lalu buat PDF.</p>
-
+ 
   <label for="pdfIn">1. PDF rapor asli</label>
   <input type="file" id="pdfIn" accept="application/pdf">
-
+ 
   <label for="raw">2. Isian orang tua (paste)</label>
   <textarea id="raw" placeholder="IDENTITAS PESERTA DIDIK&#10;&#10;1. Nama Lengkap Peserta Didik : ...&#10;2. Nomor Induk / NISN : ...&#10;..."></textarea>
-
+ 
   <label><input type="checkbox" id="useAI" style="width:auto;margin-right:8px">Rapikan isian dengan AI (Groq). Data akan dikirim ke server Groq.</label>
   <label for="groqKey">API key Groq (disimpan di browser ini saja, tidak ada di file)</label>
   <input type="password" id="groqKey" placeholder="gsk_...">
-
+ 
   <button id="go">Buat PDF</button>
   <div class="box" id="preview" hidden></div>
   <button id="dl" hidden>Download PDF</button>
   <p id="err" role="alert"></p>
 </div>
-
+ 
 <script>
 pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-
+ 
 // Key diingat di browser ini saja (localStorage), tidak ditulis ke file
 document.getElementById('groqKey').value = localStorage.getItem('groqKey') || '';
 document.getElementById('groqKey').addEventListener('change', e => {
   localStorage.setItem('groqKey', e.target.value.trim());
 });
-
+ 
 const TANGGAL = '01 Juli 2026';
 const $ = id => document.getElementById(id);
-const clean = s => (s || '').replace(/[()]/g, '').replace(/\s+/g, ' ').trim();
+const clean = s => (s || '').replace(/[()]/g, '').replace(/\s+/g, ' ').trim().replace(/[\s\/\\,;]+$/, '');
 const blankIfNone = s => /tidak perlu diisi/i.test(s) ? '' : s;
-
+ 
 // Urutan baris halaman 3 dari atas ke bawah (24 baris yang punya titik dua)
 const LABELS = [
   'Nama Lengkap', 'NISN', 'Tempat, Tanggal Lahir', 'Jenis Kelamin', 'Agama',
@@ -63,7 +63,7 @@ const LABELS = [
   'Alamat Orang Tua', 'Nomor Telepon Rumah (ortu)', '(header) Pekerjaan Orang Tua',
   'Pekerjaan Ayah', 'Pekerjaan Ibu', 'Nama Wali Siswa', 'Alamat Wali', 'Nomor Telepon Wali', 'Pekerjaan Wali'
 ];
-
+ 
 function parseWA(text) {
   const d = {};
   let sec = 0;
@@ -76,7 +76,7 @@ function parseWA(text) {
     if (idx < 0) continue;
     const label = line.slice(0, idx).replace(/^(\d{1,2}\.|[ab]\.)\s*/i, '').trim().toLowerCase();
     const val = blankIfNone(clean(line.slice(idx + 1)));
-
+ 
     if (/nama lengkap/.test(label)) d.nama = val;
     else if (/nisn/.test(label)) d.nisn = val;
     else if (/tempat/.test(label)) d.ttl = val;
@@ -100,7 +100,7 @@ function parseWA(text) {
   }
   return d;
 }
-
+ 
 // ---------- Perapian otomatis ----------
 const CITY = {
   'bdg': 'Bandung', 'bandung': 'Bandung', 'bdg barat': 'Bandung Barat', 'bandung barat': 'Bandung Barat',
@@ -121,7 +121,7 @@ const MONTHS = {
 const UPPER_WORDS = new Set(['sd', 'smp', 'sma', 'smk', 'mi', 'mts', 'ra', 'it', 'sdit', 'tk', 'kb', 'pns', 'tni', 'polri', 'rt', 'rw']);
 const SMALL_WORDS = new Set(['dan', 'di', 'ke', 'dari', 'yang', 'atau']);
 const pad2 = s => String(s).padStart(2, '0');
-
+ 
 function titleCase(s) {
   return s.replace(/\bSD\s+IT\b/i, 'SDIT').split(/\s+/).filter(Boolean).map((w, i) => {
     const lw = w.toLowerCase();
@@ -130,7 +130,7 @@ function titleCase(s) {
     return lw.replace(/(^|[-\/.])([a-z])/g, (m, p, c) => p + c.toUpperCase());
   }).join(' ');
 }
-
+ 
 function normDate(s) {
   s = s.trim();
   let m = s.match(/(\d{1,2})\s*[\/\-.]\s*(\d{1,2})\s*[\/\-.]\s*(\d{4})/);
@@ -139,12 +139,12 @@ function normDate(s) {
   if (m && MONTHS[m[2].toLowerCase()]) return pad2(m[1]) + ' ' + MONTH_NAMES[MONTHS[m[2].toLowerCase()]] + ' ' + m[3];
   return s;
 }
-
+ 
 function normPlace(p) {
   const key = p.toLowerCase().replace(/\.$/, '').replace(/\s+/g, ' ').trim();
   return CITY[key] || titleCase(p);
 }
-
+ 
 function normTtl(s) {
   const m = s.match(/^(.*?)[,\s]*(\d{1,2}\s*[\/\-.]\s*\d{1,2}\s*[\/\-.]\s*\d{4}|\d{1,2}\s+[A-Za-z]+\.?\s+\d{4})\s*$/);
   if (!m) return normPlace(s);
@@ -152,7 +152,7 @@ function normTtl(s) {
   const date = normDate(m[2]);
   return (place ? normPlace(place) + ', ' : '') + date;
 }
-
+ 
 function normAlamat(s) {
   let t = s.replace(/\s+/g, ' ').trim();
   t = t.replace(/\b(jln|jl)\.?\s*/gi, 'Jl. ')
@@ -168,20 +168,20 @@ function normAlamat(s) {
     return titleCase(p);
   }).join(', ');
 }
-
+ 
 function normPhone(s) {
   let digits = s.replace(/\D/g, '');
   if (digits.startsWith('62')) digits = '0' + digits.slice(2);
   else if (digits.startsWith('8')) digits = '0' + digits;
   return digits || s;
 }
-
+ 
 function normJk(s) {
   if (/^(p|pr|perempuan|wanita|cewek)\b/i.test(s)) return 'Perempuan';
   if (/^(l|lk|laki|pria|cowok)/i.test(s)) return 'Laki-Laki';
   return titleCase(s);
 }
-
+ 
 function normJob(s) {
   const k = s.toLowerCase().replace(/[^a-z ]/g, '').replace(/\s+/g, ' ').trim();
   const map = {
@@ -192,9 +192,13 @@ function normJob(s) {
   };
   return map[k] || titleCase(s);
 }
-
+ 
 function normalize(d) {
   const o = { ...d };
+  // Buang tanda slash/koma/titik koma di ujung semua isian (termasuk hasil AI)
+  for (const k of Object.keys(o)) {
+    if (typeof o[k] === 'string') o[k] = o[k].trim().replace(/[\s\/\\,;]+$/, '');
+  }
   if (o.nama) o.nama = titleCase(o.nama);
   if (o.nisn) o.nisn = o.nisn.replace(/\D/g, '') || o.nisn;
   if (o.ttl) o.ttl = normTtl(o.ttl);
@@ -213,7 +217,7 @@ function normalize(d) {
   if (o.pekIbu) o.pekIbu = normJob(o.pekIbu);
   return o;
 }
-
+ 
 // Nilai untuk 24 baris. null = baris header (tanpa isian).
 function slotsFrom(d) {
   const up = s => (s || '').toUpperCase();
@@ -224,7 +228,7 @@ function slotsFrom(d) {
     null, d.pekAyah || '', d.pekIbu || '', '', '', '', ''
   ];
 }
-
+ 
 function wrap(text, font, size, maxW) {
   const out = [];
   let cur = '';
@@ -236,7 +240,7 @@ function wrap(text, font, size, maxW) {
   if (cur) out.push(cur);
   return out;
 }
-
+ 
 // Timpa teks yang ada di kotak sampul (teks setelah label tertentu)
 function replaceAfter(items, label, text, page, font, white, black) {
   const i = items.findIndex(it => it.str.includes(label));
@@ -250,7 +254,7 @@ function replaceAfter(items, label, text, page, font, white, black) {
   page.drawRectangle({ x: cx - boxW / 2 - 4, y: y0 - 3, width: boxW + 8, height: size + 6, color: white });
   page.drawText(text, { x: cx - tw / 2, y: y0, size, font, color: black });
 }
-
+ 
 // Minta Groq merapikan isian. Hasilnya tetap dilewatkan ke normalize() setelahnya.
 async function aiNormalize(raw, key) {
   const sys = 'Kamu merapikan data identitas peserta didik SMP Indonesia dari teks bebas. ' +
@@ -261,7 +265,7 @@ async function aiNormalize(raw, key) {
     'kelas hanya angka romawi (VII, VIII, IX). jk berupa "Laki-Laki" atau "Perempuan". ' +
     'telpPeserta dan telpOrtu hanya angka dengan awalan 0. nisn hanya angka. ' +
     'Jika suatu data tidak ada, isi string kosong. Jangan menambah data yang tidak ada di teks.';
-
+ 
   // Ambil daftar model yang tersedia untuk key ini, lalu pilih yang paling cocok
   const mres = await fetch('https://api.groq.com/openai/v1/models', {
     headers: { 'Authorization': 'Bearer ' + key }
@@ -275,7 +279,7 @@ async function aiNormalize(raw, key) {
     ids.find(id => /llama/i.test(id)) ||
     ids[0];
   if (!model) throw new Error('Tidak ada model yang tersedia untuk key ini.');
-
+ 
   const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
@@ -297,13 +301,13 @@ async function aiNormalize(raw, key) {
   const text = j.choices[0].message.content.replace(/```json|```/g, '').trim();
   return JSON.parse(text);
 }
-
+ 
 async function build() {
   const file = $('pdfIn').files[0];
   if (!file) throw new Error('Upload PDF rapor asli dulu.');
   const raw = $('raw').value.trim();
   if (!raw) throw new Error('Paste isian orang tua dulu.');
-
+ 
   let d = parseWA(raw);
   if ($('useAI').checked) {
     const key = $('groqKey').value.trim();
@@ -317,7 +321,7 @@ async function build() {
   }
   d = normalize(d);
   if (!d.nama || !d.nisn) throw new Error('Nama dan NISN wajib ada di isian.');
-
+ 
   const bytes = new Uint8Array(await file.arrayBuffer());
   const pdfjsDoc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
   const pdf = await PDFLib.PDFDocument.load(bytes);
@@ -325,12 +329,12 @@ async function build() {
   const fontB = await pdf.embedFont(PDFLib.StandardFonts.HelveticaBold);
   const white = PDFLib.rgb(1, 1, 1), black = PDFLib.rgb(0, 0, 0);
   const pages = pdf.getPages();
-
+ 
   // --- Sampul (halaman 1): nama dan NISN ---
   const items1 = (await (await pdfjsDoc.getPage(1)).getTextContent()).items.filter(i => i.str.trim());
   replaceAfter(items1, 'Nama Peserta Didik', d.nama.toUpperCase(), pages[0], fontB, white, black);
   replaceAfter(items1, 'NISN / NIS', d.nisn, pages[0], fontB, white, black);
-
+ 
   // --- Halaman 3: identitas peserta didik ---
   const p3 = await pdfjsDoc.getPage(3);
   const items3 = (await p3.getTextContent()).items.filter(i => i.str.trim());
@@ -346,7 +350,7 @@ async function build() {
   if (ys.length !== LABELS.length) {
     throw new Error('Format halaman 3 tidak sesuai (ditemukan ' + ys.length + ' baris, seharusnya ' + LABELS.length + ')');
   }
-
+ 
   const exact = withColon.filter(i => i.str.trim() === ':');
   const colX = exact.length ? exact[0].transform[4] : withColon[0].transform[4];
   const size = (exact[0] || withColon[0]).height || 9;
@@ -354,21 +358,38 @@ async function build() {
   const W = pages[2].getWidth();
   const RIGHT = W - 50;
   const slots = slotsFrom(d);
-
+ 
   // Hapus isi lama tiap baris (area nilai di kanan titik dua)
-  const valX = [];
+  // Titik awal isian harus sama di semua baris supaya rata (pakai nilai tengah dari baris yang ada isinya)
+  const rowMinX = rowsY.map(y => {
+    const vi = items3.filter(i => Math.abs(i.transform[5] - y) < 2 && i.transform[4] > colX + 2);
+    return vi.length ? Math.min(...vi.map(i => i.transform[4])) : null;
+  });
+  const found = rowMinX.filter(v => v !== null).sort((a, b) => a - b);
+  const commonX = found.length ? found[Math.floor(found.length / 2)] : colX + 14;
+  const valX = rowsY.map(() => commonX);
+ 
   for (let r = 0; r < rowsY.length; r++) {
     const y = rowsY[r];
     const next = rowsY[r + 1];
-    const vi = items3.filter(i => Math.abs(i.transform[5] - y) < 2 && i.transform[4] > colX + 2);
-    const x = vi.length ? Math.min(...vi.map(i => i.transform[4])) : colX + 10;
-    valX.push(x);
+    const startX = Math.min(rowMinX[r] !== null ? rowMinX[r] : commonX, commonX) - 2;
     const bottom = next !== undefined ? next + 6 : y - 6;
     pages[2].drawRectangle({
-      x: x - 2, y: bottom, width: RIGHT - (x - 2), height: (y + 10) - bottom, color: white
+      x: startX, y: bottom, width: RIGHT - startX, height: (y + 10) - bottom, color: white
     });
   }
-
+ 
+  // Hapus seluruh bagian wali (baris 15, 16, 17), termasuk labelnya. Foto dan tanda tangan tidak disentuh.
+  const waliFirst = LABELS.indexOf('Nama Wali Siswa');
+  const waliLast = LABELS.indexOf('Pekerjaan Wali');
+  const waliTop = rowsY[waliFirst] + 10;
+  const waliBottom = rowsY[waliLast] - 6;
+  const waliItems = items3.filter(i => i.transform[5] <= waliTop && i.transform[5] >= waliBottom);
+  const waliLeft = waliItems.length ? Math.min(...waliItems.map(i => i.transform[4])) - 4 : 40;
+  pages[2].drawRectangle({
+    x: waliLeft, y: waliBottom, width: (W - 30) - waliLeft, height: waliTop - waliBottom, color: white
+  });
+ 
   // Tanggal di tanda tangan (kanan bawah)
   const sig = items3.find(i => i.str.includes('Bandung Barat,'));
   if (sig) {
@@ -378,7 +399,7 @@ async function build() {
     pages[2].drawRectangle({ x: sig.transform[4] - 2, y: sig.transform[5] - 3, width: Math.max(sig.width, tw) + 8, height: sz + 6, color: white });
     pages[2].drawText(txt, { x: sig.transform[4], y: sig.transform[5], size: sz, font, color: black });
   }
-
+ 
   // Tulis isian baru
   for (let r = 0; r < rowsY.length; r++) {
     const val = slots[r];
@@ -388,7 +409,7 @@ async function build() {
       pages[2].drawText(ln, { x: valX[r], y: rowsY[r] - k * (size + 3), size, font, color: black });
     });
   }
-
+ 
   const out = await pdf.save();
   const url = URL.createObjectURL(new Blob([out], { type: 'application/pdf' }));
   const dl = $('dl');
@@ -399,14 +420,14 @@ async function build() {
     a.download = 'Rapor_' + d.nama.replace(/\s+/g, '_') + '.pdf';
     a.click();
   };
-
+ 
   // Ringkasan isian untuk dicek
   const prev = $('preview');
   prev.hidden = false;
   prev.textContent = LABELS.map((l, r) => slots[r] === null ? null : l + ': ' + (slots[r] || '(kosong)'))
     .filter(Boolean).join('\n');
 }
-
+ 
 $('go').addEventListener('click', async () => {
   $('err').textContent = '';
   $('go').disabled = true;
@@ -423,3 +444,4 @@ $('go').addEventListener('click', async () => {
 </script>
 </body>
 </html>
+ 
