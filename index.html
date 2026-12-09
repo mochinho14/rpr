@@ -7,6 +7,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;700&display=swap" rel="stylesheet">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js"></script>
 <style>
   body{font-family:'Space Grotesk',sans-serif;margin:0;padding:24px;background:#fff;color:#000}
   .wrap{max-width:720px;margin:0 auto}
@@ -126,6 +127,7 @@ function titleCase(s) {
   return s.replace(/\bSD\s+IT\b/i, 'SDIT').split(/\s+/).filter(Boolean).map((w, i) => {
     const lw = w.toLowerCase();
     if (UPPER_WORDS.has(lw.replace(/\.$/, ''))) return w.toUpperCase();
+    if (/\d/.test(w)) return w.toUpperCase();   // blok 1a -> 1A, rt01 -> RT01
     if (i > 0 && SMALL_WORDS.has(lw)) return lw;
     return lw.replace(/(^|[-\/.])([a-z])/g, (m, p, c) => p + c.toUpperCase());
   }).join(' ');
@@ -155,7 +157,8 @@ function normTtl(s) {
  
 function normAlamat(s) {
   let t = s.replace(/\s+/g, ' ').trim();
-  t = t.replace(/\b(jln|jl)\.?\s*/gi, 'Jl. ')
+  t = t.replace(/\bno\.?\s*(?=\d)/gi, 'No. ')
+       .replace(/\b(jln|jl)\.?\s*/gi, 'Jl. ')
        .replace(/\bkp\.?\s*/gi, 'Kp. ')
        .replace(/\brt\.?\s*(\d{1,2})\s*\/\s*(\d{1,2})/gi, (m, a, b) => ', RT ' + pad2(a) + '/' + pad2(b))
        .replace(/\brw\.?\s*(\d{1,2})/gi, (m, a) => ', RW ' + pad2(a))
@@ -250,8 +253,8 @@ function replaceAfter(items, label, text, page, font, white, black) {
   const x0 = target.transform[4], y0 = target.transform[5];
   const tw = font.widthOfTextAtSize(text, size);
   const boxW = Math.max(target.width, tw);
-  const cx = x0 + target.width / 2;
-  page.drawRectangle({ x: cx - boxW / 2 - 4, y: y0 - 3, width: boxW + 8, height: size + 6, color: white });
+  const cx = page.getWidth() / 2;
+  page.drawRectangle({ x: cx - boxW / 2 - 4, y: y0 - 4, width: boxW + 8, height: size * 0.73 + 6, color: white });
   page.drawText(text, { x: cx - tw / 2, y: y0, size, font, color: black });
 }
  
@@ -266,40 +269,46 @@ async function aiNormalize(raw, key) {
     'telpPeserta dan telpOrtu hanya angka dengan awalan 0. nisn hanya angka. ' +
     'Jika suatu data tidak ada, isi string kosong. Jangan menambah data yang tidak ada di teks.';
  
-  // Ambil daftar model yang tersedia untuk key ini, lalu pilih yang paling cocok
+  // Ambil daftar model, buang model suara/moderasi/embedding, lalu urutkan model chat yang cocok
   const mres = await fetch('https://api.groq.com/openai/v1/models', {
     headers: { 'Authorization': 'Bearer ' + key }
   });
   if (!mres.ok) throw new Error('Tidak bisa ambil daftar model (status ' + mres.status + '). Cek API key.');
   const mj = await mres.json();
-  const ids = (mj.data || []).map(m => m.id).filter(id => !/whisper|guard|tts|distil/i.test(id));
-  const model =
-    ids.find(id => /llama.*70b/i.test(id) && /versatile/i.test(id)) ||
-    ids.find(id => /llama.*70b/i.test(id)) ||
-    ids.find(id => /llama/i.test(id)) ||
-    ids[0];
-  if (!model) throw new Error('Tidak ada model yang tersedia untuk key ini.');
+  const ids = (mj.data || []).map(m => m.id)
+    .filter(id => !/orpheus|playai|tts|whisper|guard|safeguard|distil|embed|compound/i.test(id));
+  const PREF = [/llama.*70b.*versatile/i, /gpt-oss-120b/i, /gpt-oss-20b/i, /qwen/i, /kimi/i, /llama.*70b/i, /llama/i, /gemma/i, /mixtral/i];
+  const candidates = [];
+  for (const p of PREF) for (const id of ids) if (p.test(id) && !candidates.includes(id)) candidates.push(id);
+  if (!candidates.length) throw new Error('Tidak ada model chat yang cocok. Model tersedia: ' + ids.join(', '));
  
-  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-    body: JSON.stringify({
-      model: model,
-      temperature: 0,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: sys },
-        { role: 'user', content: raw }
-      ]
-    })
-  });
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error('status ' + res.status + ', model "' + model + '". Balasan Groq: ' + body.slice(0, 300));
+  // Coba beberapa model berurutan sampai ada yang berhasil
+  let lastErr = '';
+  for (const model of candidates.slice(0, 4)) {
+    const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+      body: JSON.stringify({
+        model: model,
+        temperature: 0,
+        messages: [
+          { role: 'system', content: sys },
+          { role: 'user', content: raw }
+        ]
+      })
+    });
+    if (!res.ok) {
+      lastErr = 'model "' + model + '" status ' + res.status + ': ' + (await res.text()).slice(0, 200);
+      continue;
+    }
+    const j = await res.json();
+    const text = (j.choices && j.choices[0] && j.choices[0].message.content) || '';
+    const m = text.match(/\{[\s\S]*\}/);
+    if (!m) { lastErr = 'model "' + model + '" tidak membalas JSON'; continue; }
+    try { return JSON.parse(m[0]); }
+    catch (e) { lastErr = 'model "' + model + '" membalas JSON yang tidak valid'; }
   }
-  const j = await res.json();
-  const text = j.choices[0].message.content.replace(/```json|```/g, '').trim();
-  return JSON.parse(text);
+  throw new Error(lastErr || 'Semua model gagal');
 }
  
 async function build() {
@@ -325,8 +334,19 @@ async function build() {
   const bytes = new Uint8Array(await file.arrayBuffer());
   const pdfjsDoc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
   const pdf = await PDFLib.PDFDocument.load(bytes);
-  const font = await pdf.embedFont(PDFLib.StandardFonts.Helvetica);
-  const fontB = await pdf.embedFont(PDFLib.StandardFonts.HelveticaBold);
+  // Pakai font asli rapor (DejaVu Sans Condensed). Kalau gagal dimuat, pakai Helvetica.
+  let font, fontB;
+  try {
+    pdf.registerFontkit(fontkit);
+    const base = 'https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/';
+    const [r, b] = await Promise.all([fetch(base + 'DejaVuSansCondensed.ttf'), fetch(base + 'DejaVuSansCondensed-Bold.ttf')]);
+    if (!r.ok || !b.ok) throw new Error('font tidak termuat');
+    font = await pdf.embedFont(await r.arrayBuffer(), { subset: true });
+    fontB = await pdf.embedFont(await b.arrayBuffer(), { subset: true });
+  } catch (e) {
+    font = await pdf.embedFont(PDFLib.StandardFonts.Helvetica);
+    fontB = await pdf.embedFont(PDFLib.StandardFonts.HelveticaBold);
+  }
   const white = PDFLib.rgb(1, 1, 1), black = PDFLib.rgb(0, 0, 0);
   const pages = pdf.getPages();
  
@@ -353,41 +373,26 @@ async function build() {
  
   const exact = withColon.filter(i => i.str.trim() === ':');
   const colX = exact.length ? exact[0].transform[4] : withColon[0].transform[4];
-  const size = (exact[0] || withColon[0]).height || 9;
+  const size = (exact[0] || withColon[0]).height || 11;
   const rowsY = ys;
   const W = pages[2].getWidth();
   const RIGHT = W - 50;
   const slots = slotsFrom(d);
  
-  // Hapus isi lama tiap baris (area nilai di kanan titik dua)
-  // Titik awal isian harus sama di semua baris supaya rata (pakai nilai tengah dari baris yang ada isinya)
-  const rowMinX = rowsY.map(y => {
+  // Posisi kolom diambil dari PDF (templatenya sama untuk semua rapor)
+  const numX = Math.min(...items3.filter(i => /^\d+\.$/.test(i.str.trim())).map(i => i.transform[4]));
+  const labelX = items3.find(i => i.str.includes('Nama Lengkap')).transform[4];
+  const found = rowsY.map(y => {
     const vi = items3.filter(i => Math.abs(i.transform[5] - y) < 2 && i.transform[4] > colX + 2);
     return vi.length ? Math.min(...vi.map(i => i.transform[4])) : null;
-  });
-  const found = rowMinX.filter(v => v !== null).sort((a, b) => a - b);
-  const commonX = found.length ? found[Math.floor(found.length / 2)] : colX + 14;
-  const valX = rowsY.map(() => commonX);
+  }).filter(v => v !== null).sort((a, b) => a - b);
+  const valX = found.length ? found[Math.floor(found.length / 2)] : colX + 14;
  
-  for (let r = 0; r < rowsY.length; r++) {
-    const y = rowsY[r];
-    const next = rowsY[r + 1];
-    const startX = Math.min(rowMinX[r] !== null ? rowMinX[r] : commonX, commonX) - 2;
-    const bottom = next !== undefined ? next + 6 : y - 6;
-    pages[2].drawRectangle({
-      x: startX, y: bottom, width: RIGHT - startX, height: (y + 10) - bottom, color: white
-    });
-  }
- 
-  // Hapus seluruh bagian wali (baris 15, 16, 17), termasuk labelnya. Foto dan tanda tangan tidak disentuh.
-  const waliFirst = LABELS.indexOf('Nama Wali Siswa');
-  const waliLast = LABELS.indexOf('Pekerjaan Wali');
-  const waliTop = rowsY[waliFirst] + 10;
-  const waliBottom = rowsY[waliLast] - 6;
-  const waliItems = items3.filter(i => i.transform[5] <= waliTop && i.transform[5] >= waliBottom);
-  const waliLeft = waliItems.length ? Math.min(...waliItems.map(i => i.transform[4])) - 4 : 40;
+  // Hapus seluruh tabel lama (termasuk bagian wali). Foto dan tanda tangan tidak disentuh.
+  const tableTop = rowsY[0] + 12;
+  const tableBottom = rowsY[rowsY.length - 1] - 6;
   pages[2].drawRectangle({
-    x: waliLeft, y: waliBottom, width: (W - 30) - waliLeft, height: waliTop - waliBottom, color: white
+    x: numX - 4, y: tableBottom, width: (W - 30) - (numX - 4), height: tableTop - tableBottom, color: white
   });
  
   // Tanggal di tanda tangan (kanan bawah)
@@ -400,14 +405,49 @@ async function build() {
     pages[2].drawText(txt, { x: sig.transform[4], y: sig.transform[5], size: sz, font, color: black });
   }
  
-  // Tulis isian baru
-  for (let r = 0; r < rowsY.length; r++) {
-    const val = slots[r];
-    if (!val) continue;
-    const lines = wrap(val, font, size, RIGHT - valX[r]);
-    lines.forEach((ln, k) => {
-      pages[2].drawText(ln, { x: valX[r], y: rowsY[r] - k * (size + 3), size, font, color: black });
-    });
+  // Gambar ulang tabel dengan jarak baris seragam (tanpa bagian wali)
+  const TABLE = [
+    { n: '1.', l: 'Nama Lengkap Peserta Didik', s: 0 },
+    { n: '2.', l: 'Nomor Induk/NISN', s: 1 },
+    { n: '3.', l: 'Tempat ,Tanggal Lahir', s: 2 },
+    { n: '4.', l: 'Jenis Kelamin', s: 3 },
+    { n: '5.', l: 'Agama', s: 4 },
+    { n: '6.', l: 'Status dalam Keluarga', s: 5 },
+    { n: '7.', l: 'Anak ke', s: 6 },
+    { n: '8.', l: 'Alamat Peserta Didik', s: 7 },
+    { n: '9.', l: 'Nomor Telepon Rumah', s: 8 },
+    { n: '10.', l: 'Sekolah Asal', s: 9 },
+    { n: '11.', l: 'Diterima di sekolah ini', s: 10 },
+    { l: 'Di kelas', s: 11 },
+    { l: 'Pada tanggal', s: 12 },
+    { n: '12.', l: 'Nama Orang Tua', nocolon: true },
+    { l: 'a. Ayah', s: 13 },
+    { l: 'b. Ibu', s: 14 },
+    { n: '13.', l: 'Alamat Orang Tua', s: 15 },
+    { l: 'Nomor Telepon Rumah', s: 16 },
+    { n: '14.', l: 'Pekerjaan Orang Tua :', nocolon: true },
+    { l: 'a. Ayah', s: 18 },
+    { l: 'b. Ibu', s: 19 }
+  ];
+  const STEP = 19.8, WRAP_EXTRA = 15.6, WRAP_LINE = 17;
+  const maxW = RIGHT - valX;
+  let y = rowsY[0];
+  for (const row of TABLE) {
+    const txt = (t, x, yy, sz) => pages[2].drawText(t, { x, y: yy, size: sz, font, color: black });
+    if (row.n) txt(row.n, numX, y, size);
+    txt(row.l, labelX, y, size);
+    if (!row.nocolon) txt(':', colX, y, size);
+ 
+    const val = row.s !== undefined ? slots[row.s] : null;
+    let extra = 0;
+    if (val) {
+      let sz = size;
+      let lines = wrap(val, font, sz, maxW);
+      while (lines.length > 2 && sz > 8) { sz -= 0.5; lines = wrap(val, font, sz, maxW); }
+      lines.slice(0, 2).forEach((ln, k) => txt(ln, valX, y - k * WRAP_LINE, sz));
+      if (lines.length > 1) extra = WRAP_EXTRA;
+    }
+    y -= STEP + extra;
   }
  
   const out = await pdf.save();
